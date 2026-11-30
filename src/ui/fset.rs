@@ -580,7 +580,7 @@ impl WeeChatApp {
                 }
                 client.send_message(&raw_id, &format!("/mute /set fset.format.option2 \"{}\"", machine_format()));
                 client.send_message(&raw_id, "/mute /set fset.look.format_number 2");
-                client.fetch_lines(&raw_id, crate::ui::app::MAX_STORED_LINES);
+                client.fetch_lines(&raw_id, crate::ui::history::max_lines());
                 self.fset_state.session = FsetSession::Active { buffer_id, conn, saved: SavedFormat::default(), known: false, left_at: None };
             }
             FsetSession::Active { conn, saved, known: known @ false, .. } => {

@@ -412,7 +412,7 @@ pub const LOAD_MORE_LINES: usize = 300;
 /// Lines drawn above a line the chat jumps to.
 const JUMP_CONTEXT_LINES: usize = 40;
 /// How long the line the chat jumped to stays marked.
-const JUMP_MARK_SECS: f32 = 2.5;
+pub(crate) const JUMP_MARK_SECS: f32 = 2.5;
 pub const MAX_STORED_LINES: usize = 10_000;
 
 /// Reorder `buffers` by moving the dragged item (and its whole server group when it is a server
@@ -750,6 +750,12 @@ pub struct AppSettings {
     /// How many minutes count as lately.
     #[serde(default = "default_smart_filter_minutes")]
     pub smart_filter_minutes: u32,
+    /// Lines of a buffer shown when it opens, and fetched from WeeChat on selecting it.
+    #[serde(default = "default_scrollback_lines")]
+    pub scrollback_lines: usize,
+    /// Lines kept per buffer; loading older lines stops here.
+    #[serde(default = "default_max_stored_lines")]
+    pub max_stored_lines: usize,
     /// Buffers that show or hide filtered lines whatever the setting says, by the key
     /// muted buffers use.
     #[serde(default)]
@@ -911,6 +917,8 @@ pub struct AppSettings {
 
 fn default_true() -> bool { true }
 fn default_smart_filter_minutes() -> u32 { 5 }
+fn default_scrollback_lines() -> usize { INITIAL_LINES }
+fn default_max_stored_lines() -> usize { MAX_STORED_LINES }
 
 /// A buffer's own say on filtered lines, over the setting's.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -934,6 +942,8 @@ impl Default for AppSettings {
             show_filtered_lines: false,
             smart_filter: true,
             smart_filter_minutes: default_smart_filter_minutes(),
+            scrollback_lines: default_scrollback_lines(),
+            max_stored_lines: default_max_stored_lines(),
             buffer_filter: HashMap::new(),
             colored_nicks: true,
             group_nicklist: false,
@@ -1044,6 +1054,8 @@ pub struct WeeChatApp {
     pub(crate) show_filtered_lines: bool,
     pub(crate) smart_filter: bool,
     pub(crate) smart_filter_minutes: u32,
+    pub(crate) scrollback_lines: usize,
+    pub(crate) max_stored_lines: usize,
     pub(crate) buffer_filter: HashMap<String, FilterMode>,
     /// What each IRC, soju, ZNC or Injected buffer's smart filter remembers.
     pub(crate) smart_filters: HashMap<String, crate::relay::smartfilter::SmartFilter>,
@@ -1200,6 +1212,15 @@ pub struct WeeChatApp {
 
     // Set to the buffer ID while a "load more" history request is in flight.
     pub(crate) loading_more_buffer_id: Option<String>,
+    /// What is known of each WeeChat buffer's history, by buffer id.
+    pub(crate) history: HashMap<String, crate::ui::history::HistoryState>,
+    /// The line to keep in view while older ones load above it: (buffer id, line id).
+    pub(crate) history_anchor: Option<(String, String)>,
+    /// The total the strip's number box loads.
+    pub(crate) history_custom: usize,
+    /// Buffers whose loaded scrollback is shown whole until another buffer is opened:
+    /// the view otherwise falls back to the newest lines while it is at the bottom.
+    pub(crate) history_expanded: HashSet<String>,
 
     // Transient search text inside the font-family dropdown.
     pub(crate) font_search: String,
@@ -1408,6 +1429,8 @@ impl WeeChatApp {
             show_filtered_lines: settings.show_filtered_lines,
             smart_filter: settings.smart_filter,
             smart_filter_minutes: settings.smart_filter_minutes,
+            scrollback_lines: settings.scrollback_lines.clamp(50, 5000),
+            max_stored_lines: settings.max_stored_lines.clamp(1000, 200_000),
             buffer_filter: settings.buffer_filter,
             smart_filters: HashMap::new(),
             colored_nicks: settings.colored_nicks,
@@ -1508,6 +1531,10 @@ impl WeeChatApp {
             request_attention: false,
             notify_initialized: false,
             loading_more_buffer_id: None,
+            history: HashMap::new(),
+            history_anchor: None,
+            history_custom: 2000,
+            history_expanded: HashSet::new(),
             font_search: String::new(),
             theme_search: String::new(),
             theme_before_preview: None,
@@ -1783,10 +1810,12 @@ impl WeeChatApp {
             self.mentions_seen_in(&id);
         }
         // Back where it was if it was scrolled up, else the newest lines.
+        let scrollback = self.scrollback_lines;
+        self.history_expanded.remove(&id);
         self.chat_view_start = match self.chat_positions.get(&id) {
             Some((start, false)) => start.clone(),
             _ => self.buffer_by_id(&id).and_then(|b| {
-                b.messages.len().checked_sub(INITIAL_LINES).map(|i| b.messages[i].id.clone())
+                b.messages.len().checked_sub(scrollback).map(|i| b.messages[i].id.clone())
             }),
         };
         let sync_read = self.syncs_read(&id);
@@ -1801,7 +1830,11 @@ impl WeeChatApp {
             // fset has a line per option, often thousands. On WeeChat the fset session
             // fetches them once the panel's format is in place.
             let is_fset = crate::ui::fset::is_fset_buffer(&buffer.full_name);
-            let lines = if is_fset { MAX_STORED_LINES } else { INITIAL_LINES };
+            let lines = if is_fset { crate::ui::history::max_lines() } else { scrollback };
+            // Where fetch_lines gets the newest N, the answer says whether there is more.
+            if !is_fset && !is_list && self.client_for_buffer(&id).is_some_and(|(c, _)| c.history_is_counted()) {
+                self.history.entry(id.clone()).or_default().pending.push_back(lines);
+            }
             if let Some((client, raw_id)) = self.client_for_buffer(&id).filter(|_| !is_list) {
                 client.refresh_buffer(&raw_id);
                 if !(is_fset && client.supports_completion()) {
@@ -2194,6 +2227,8 @@ impl eframe::App for WeeChatApp {
             show_filtered_lines: self.show_filtered_lines,
             smart_filter: self.smart_filter,
             smart_filter_minutes: self.smart_filter_minutes,
+            scrollback_lines: self.scrollback_lines,
+            max_stored_lines: self.max_stored_lines,
             buffer_filter: self.buffer_filter.clone(),
             colored_nicks: self.colored_nicks,
             group_nicklist: self.group_nicklist,
@@ -2263,6 +2298,7 @@ impl eframe::App for WeeChatApp {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        crate::ui::history::set_max_lines(self.max_stored_lines);
         let ctx = &root_ui.ctx().clone();
 
         #[cfg(not(target_os = "macos"))]
@@ -3854,7 +3890,7 @@ impl eframe::App for WeeChatApp {
                     let chat_start = match (&self.chat_view_start, &current_buffer_messages) {
                         (Some(anchor), Some(messages)) if self.search_text.is_empty() => messages.iter()
                             .position(|l| &l.id == anchor)
-                            .unwrap_or_else(|| messages.len().saturating_sub(INITIAL_LINES)),
+                            .unwrap_or_else(|| messages.len().saturating_sub(self.scrollback_lines)),
                         _ => 0,
                     };
                     let mut show_older_in_memory = false;
@@ -3863,6 +3899,17 @@ impl eframe::App for WeeChatApp {
                     // The chat runs up to the nick list; a bar on that border looks like
                     // the nick list's own.
                     ui.spacing_mut().scroll.bar_outer_margin = 6.0;
+                    // On WeeChat: how much of the buffer is loaded, and how to load more.
+                    let counted_history = current_buffer_id.as_deref()
+                        .and_then(|id| self.client_for_buffer(id))
+                        .is_some_and(|(c, _)| c.history_is_counted());
+                    if counted_history {
+                        if let Some(id) = current_buffer_id.clone() {
+                            if let Some(total) = self.draw_history_header(ui, &id, text_muted) {
+                                pending_load_more = Some((id, total));
+                            }
+                        }
+                    }
                     // A scroll position per buffer: one shared by all of them carried one
                     // buffer's offset into the next, which then opened scrolled up.
                     let chat_scroll = ScrollArea::vertical()
@@ -3880,7 +3927,7 @@ impl eframe::App for WeeChatApp {
                         ui.spacing_mut().item_spacing.y = self.sp(1.0);
                         Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
                             if let (Some(buf_id), Some(messages)) = (current_buffer_id.as_ref(), current_buffer_messages.as_ref()) {
-                                if chat_start > 0 || messages.len() >= INITIAL_LINES {
+                                if chat_start > 0 || (!counted_history && messages.len() >= self.scrollback_lines) {
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.add_space((ui.available_width() - 180.0).max(0.0) / 2.0);
@@ -4361,15 +4408,16 @@ impl eframe::App for WeeChatApp {
                     if let (Some(id), true) = (&current_buffer_id, self.search_text.is_empty()) {
                         self.chat_positions.insert(id.clone(), (self.chat_view_start.clone(), at_bottom));
                     }
+                    let expanded = current_buffer_id.as_ref().is_some_and(|id| self.history_expanded.contains(id));
                     if let Some(messages) = &current_buffer_messages {
                         if show_older_in_memory {
                             self.chat_view_start = chat_start.checked_sub(LOAD_MORE_LINES)
                                 .map(|i| messages[i].id.clone());
-                        } else if self.search_text.is_empty() && messages.len() - chat_start > 2 * INITIAL_LINES {
+                        } else if !expanded && self.search_text.is_empty() && messages.len() - chat_start > 2 * self.scrollback_lines {
                             // Lines keep arriving while the view is open. At the bottom the
                             // older ones can go without moving anything on screen.
                             if at_bottom {
-                                self.chat_view_start = Some(messages[messages.len() - INITIAL_LINES].id.clone());
+                                self.chat_view_start = Some(messages[messages.len() - self.scrollback_lines].id.clone());
                             }
                         }
                     }
@@ -4449,6 +4497,12 @@ impl eframe::App for WeeChatApp {
         self.show_settings_window(ctx, accent_color, is_light);
         self.show_connections_window(ctx, accent_color, is_light);
 
+        if let Some((buf_id, count)) = pending_load_more.clone() {
+            if self.client_for_buffer(&buf_id).is_some_and(|(c, _)| c.history_is_counted()) {
+                self.request_history(&buf_id, count);
+                pending_load_more = None;
+            }
+        }
         if let Some((buf_id, count)) = pending_load_more {
             // Show all of what arrives.
             self.chat_view_start = None;

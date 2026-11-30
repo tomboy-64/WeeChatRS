@@ -1,6 +1,7 @@
 use crate::relay::backend::BackendEvent;
 use crate::relay::models::*;
-use crate::ui::app::{WeeChatApp, MAX_STORED_LINES};
+use crate::ui::app::{WeeChatApp, JUMP_MARK_SECS};
+use crate::ui::history::{self, max_lines};
 use chrono::{Utc, DateTime, Local};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -16,6 +17,15 @@ impl WeeChatApp {
     pub(crate) fn handle_event(&mut self, conn_prefix: &str, event: BackendEvent) {
         match event {
             BackendEvent::Connected => {
+                // Replies to requests of the connection that dropped never come.
+                let own = format!("{}/", conn_prefix);
+                self.history.retain(|id, _| !id.starts_with(&own));
+                if self.loading_more_buffer_id.as_deref().is_some_and(|id| id.starts_with(&own)) {
+                    self.loading_more_buffer_id = None;
+                }
+                if self.history_anchor.as_ref().is_some_and(|(id, _)| id.starts_with(&own)) {
+                    self.history_anchor = None;
+                }
                 if let Some(conn) = self.connections.iter_mut().find(|c| c.prefix == conn_prefix) {
                     conn.lag.clear();
                     conn.link_lag = Default::default();
@@ -304,7 +314,7 @@ impl WeeChatApp {
                         }
                     }
                     Arc::make_mut(&mut buf.messages).push_back(line);
-                    if buf.messages.len() > MAX_STORED_LINES {
+                    if buf.messages.len() > max_lines() {
                         Arc::make_mut(&mut buf.messages).pop_front();
                     }
                 }
@@ -410,14 +420,14 @@ impl WeeChatApp {
                         for line in lines.into_iter().rev() {
                             Arc::make_mut(&mut buf.messages).push_front(line);
                         }
-                        while buf.messages.len() > MAX_STORED_LINES {
+                        while buf.messages.len() > max_lines() {
                             Arc::make_mut(&mut buf.messages).pop_back();
                         }
                     } else {
                         for line in lines {
                             Arc::make_mut(&mut buf.messages).push_back(line);
                         }
-                        while buf.messages.len() > MAX_STORED_LINES {
+                        while buf.messages.len() > max_lines() {
                             Arc::make_mut(&mut buf.messages).pop_front();
                         }
                     }
@@ -1093,17 +1103,27 @@ impl WeeChatApp {
         let mut log_entry: Option<String> = None;
         let is_load_more = self.loading_more_buffer_id.as_deref() == Some(&full_buffer_id);
         let is_selected = self.selected_buffer_id.as_deref() == Some(&full_buffer_id);
+        let received = lines.len();
+        let (requested, was_exhausted) = {
+            let h = self.history.entry(full_buffer_id.clone()).or_default();
+            (h.pending.pop_front().unwrap_or(0), h.exhausted)
+        };
+        let mut kept_older = false;
         if let Some(idx) = self.buffer_idx_of(&full_buffer_id) {
             let buffer = &mut self.buffers[idx];
-            let mut deque: std::collections::VecDeque<Line> = lines.into();
-            if deque.len() > MAX_STORED_LINES {
-                let excess = deque.len() - MAX_STORED_LINES;
-                deque.drain(0..excess);
-            }
-            let line_count = deque.len();
+            // The newest lines WeeChat has are merged into what is held, so scrollback
+            // loaded earlier stays. The fset panel redraws its whole content each time.
+            let held = if crate::ui::fset::is_fset_buffer(&buffer.full_name) {
+                std::collections::VecDeque::new()
+            } else {
+                let held = std::mem::take(&mut buffer.messages);
+                Arc::try_unwrap(held).unwrap_or_else(|shared| (*shared).clone())
+            };
+            let (deque, kept) = history::merge_lines(held, lines, max_lines());
+            kept_older = kept;
             log_entry = Some(format!(
                 "← GET /api/buffers/{}/lines  {} lines{}  [#{}]",
-                raw_buffer_id, line_count,
+                raw_buffer_id, received,
                 if is_load_more { " (load more)" } else { "" },
                 buffer.name
             ));
@@ -1124,8 +1144,23 @@ impl WeeChatApp {
                 }
             }
         }
+        self.history.entry(full_buffer_id.clone()).or_default().exhausted =
+            history::is_exhausted(received, requested, was_exhausted, kept_older);
         if is_load_more {
             self.loading_more_buffer_id = None;
+            // Older lines came in above the one that was first in view: keep it there.
+            // The jump is marked as already faded, so it only scrolls.
+            if let Some((_, anchor)) = self.history_anchor.take().filter(|(b, _)| *b == full_buffer_id) {
+                let prepended = self.buffer_by_id(&full_buffer_id).is_some_and(|b| {
+                    b.messages.front().is_some_and(|l| l.id != anchor) && b.messages.iter().any(|l| l.id == anchor)
+                });
+                if is_selected && prepended {
+                    let faded = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs_f32(JUMP_MARK_SECS + 1.0))
+                        .unwrap_or_else(std::time::Instant::now);
+                    self.jump_to_line = Some((anchor, faded, false));
+                }
+            }
         }
         if let Some(entry) = log_entry {
             self.log_conn_for(conn_prefix, entry);
@@ -1387,7 +1422,7 @@ impl WeeChatApp {
                             }
                         } else {
                             Arc::make_mut(&mut buffer.messages).push_back(line.clone());
-                            if buffer.messages.len() > MAX_STORED_LINES {
+                            if buffer.messages.len() > max_lines() {
                                 Arc::make_mut(&mut buffer.messages).pop_front();
                             }
                             new_mention = is_highlight && displayed && !is_self_msg && !is_selected
@@ -1476,7 +1511,7 @@ impl WeeChatApp {
                             let message = obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
                             let timestamp = Self::parse_date(obj.get("date"));
                             Arc::make_mut(&mut buffer.messages).push_back(Line::new(line_id, timestamp, prefix.to_string(), message.to_string(), displayed, false));
-                            if buffer.messages.len() > MAX_STORED_LINES {
+                            if buffer.messages.len() > max_lines() {
                                 Arc::make_mut(&mut buffer.messages).pop_front();
                             }
                         }

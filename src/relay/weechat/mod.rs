@@ -493,6 +493,8 @@ impl BackendClient for WeeChatClient {
         );
     }
 
+    fn history_is_counted(&self) -> bool { true }
+
     fn supports_completion(&self) -> bool { true }
 
     // WeeChat's /list fills its own list buffer, whose rows the app reads.

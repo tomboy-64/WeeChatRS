@@ -212,6 +212,11 @@ pub trait BackendClient: Send {
     /// Request historical lines for a buffer (most recent `count` lines).
     fn fetch_lines(&self, buffer_id: &str, count: usize);
 
+    /// True if `fetch_lines(n)` answers with the newest `n` lines, so a shorter answer
+    /// means the buffer has no more and a larger `n` loads older lines (WeeChat).
+    /// The app then shows how much is loaded and lets the user choose how much to load.
+    fn history_is_counted(&self) -> bool { false }
+
     /// Request the nicklist for a buffer.
     fn fetch_nicks(&self, buffer_id: &str);
 

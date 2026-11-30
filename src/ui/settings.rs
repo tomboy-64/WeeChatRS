@@ -379,6 +379,15 @@ impl WeeChatApp {
             });
         });
         hint(ui, "On IRC, soju, ZNC and Injected, as WeeChat does. A join shows after all when the nick speaks soon after. WeeChat filters on its server. Applies to new lines.");
+        ui.horizontal(|ui| {
+            ui.label("Lines shown when a buffer opens");
+            ui.add(egui::DragValue::new(&mut self.scrollback_lines).range(50..=5000).speed(10));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Lines kept per buffer");
+            ui.add(egui::DragValue::new(&mut self.max_stored_lines).range(1000..=200_000).speed(100));
+        });
+        hint(ui, "The newest lines fetched from WeeChat when a buffer opens, and the most a buffer holds, older lines loaded from WeeChat included. Larger values use more memory and slow long buffers down.");
         ui.checkbox(&mut self.colored_nicks, "Coloured nicknames in the nick list");
         ui.checkbox(&mut self.group_nicklist, "Group the nick list by rank");
         hint(ui, "Owners, Admins, Operators, Half-ops, Voiced and Users, each under its own heading.");

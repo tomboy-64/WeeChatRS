@@ -146,6 +146,8 @@ All of them can be rebound in **Settings → Keybinds**.
 | `Alt + 1–9` | Jump to buffer by number |
 | `Tab` | Complete nick, emoji or WeeChat command (cycles matches) |
 | `Arrow ↑ / ↓` | Cycle command history (input bar) |
+| `PgUp / PgDn` | Scroll the chat history by a page |
+| `Home / End` | Scroll to the top / bottom of the chat (with an empty input bar; `⌘/Ctrl + Home / End` always) |
 | `Enter` | Send message |
 
 </details>

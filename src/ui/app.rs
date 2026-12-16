@@ -425,6 +425,35 @@ pub const LOAD_MORE_LINES: usize = 300;
 const JUMP_CONTEXT_LINES: usize = 40;
 /// How long the line the chat jumped to stays marked.
 const JUMP_MARK_SECS: f32 = 2.5;
+
+/// A keyboard request to move the chat history: a page with PgUp/PgDn, or to
+/// either end with Home/End.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatScroll {
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+impl ChatScroll {
+    /// How far to move the chat, in points, for this request. Positive moves the
+    /// content down, so the view goes up, as egui's `scroll_with_delta` expects.
+    /// `offset` is how far the view is from the top, `viewport` its height,
+    /// `content` the height of everything in it, `row` one text line.
+    pub(crate) fn delta(self, offset: f32, viewport: f32, content: f32, row: f32) -> f32 {
+        let max_offset = (content - viewport).max(0.0);
+        let offset = offset.clamp(0.0, max_offset);
+        // A page keeps a couple of lines of the last one in view, to read on from.
+        let page = (viewport - 2.0 * row).max(viewport * 0.5).max(0.0);
+        match self {
+            Self::PageUp => page.min(offset),
+            Self::PageDown => -page.min(max_offset - offset),
+            Self::Top => offset,
+            Self::Bottom => -(max_offset - offset),
+        }
+    }
+}
 pub const MAX_STORED_LINES: usize = 10_000;
 
 /// Reorder `buffers` by moving the dragged item (and its whole server group when it is a server
@@ -1204,6 +1233,11 @@ pub struct WeeChatApp {
     pub(crate) divider_held: Option<Option<String>>,
     /// The chat's height last frame, to draw again at once when it changes.
     pub(crate) chat_content_height: f32,
+    /// The chat's scroll offset and visible height last frame, for paging with the keyboard.
+    pub(crate) chat_scroll_offset: f32,
+    pub(crate) chat_viewport_height: f32,
+    /// A PgUp/PgDn/Home/End press waiting to move the chat this frame.
+    pub(crate) chat_scroll_request: Option<ChatScroll>,
 
     // Muted buffers (stored by full_name, stable across WeeChat restarts).
     pub(crate) muted_buffer_names: HashSet<String>,
@@ -1540,6 +1574,9 @@ impl WeeChatApp {
             selected_view_since: None,
             divider_held: None,
             chat_content_height: 0.0,
+            chat_scroll_offset: 0.0,
+            chat_viewport_height: 0.0,
+            chat_scroll_request: None,
             muted_buffer_names: settings.muted_buffer_names,
             buffer_notify: settings.buffer_notify,
             highlight_words_text: settings.highlight_words.join(", "),
@@ -2535,6 +2572,14 @@ impl eframe::App for WeeChatApp {
         let mut open_settings_shortcut = false;
         let mut open_connections_shortcut = false;
         let quick_switcher_open = self.quick_switcher.open;
+        let mut chat_scroll_key: Option<ChatScroll> = None;
+        // Home/End move the cursor in a text field with text in it; with nothing
+        // there to move through they scroll the chat instead.
+        let home_end_scrolls = match ctx.memory(|m| m.focused()) {
+            Some(id) if id == crate::ui::input::input_id() => self.input_text.is_empty(),
+            Some(_) => !ctx.text_edit_focused(),
+            None => true,
+        };
 
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::Tab) {
@@ -2585,6 +2630,21 @@ impl eframe::App for WeeChatApp {
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) { history_up = true; }
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) { history_down = true; }
             }
+
+            // Paging through the chat history. The input line is a single line, so
+            // PgUp/PgDn mean nothing to it and always scroll. Ctrl/⌘+Home/End always
+            // go to the top or bottom; plain Home/End only do when they have no text
+            // to move the cursor in.
+            if !quick_switcher_open {
+                if i.consume_key(Modifiers::NONE, Key::PageUp) { chat_scroll_key = Some(ChatScroll::PageUp); }
+                if i.consume_key(Modifiers::NONE, Key::PageDown) { chat_scroll_key = Some(ChatScroll::PageDown); }
+                if i.consume_key(Modifiers::COMMAND, Key::Home) { chat_scroll_key = Some(ChatScroll::Top); }
+                if i.consume_key(Modifiers::COMMAND, Key::End) { chat_scroll_key = Some(ChatScroll::Bottom); }
+                if home_end_scrolls {
+                    if i.consume_key(Modifiers::NONE, Key::Home) { chat_scroll_key = Some(ChatScroll::Top); }
+                    if i.consume_key(Modifiers::NONE, Key::End) { chat_scroll_key = Some(ChatScroll::Bottom); }
+                }
+            }
         });
 
         if arrow_up_shortcut { self.cycle_buffer(-1); }
@@ -2594,6 +2654,7 @@ impl eframe::App for WeeChatApp {
             if !self.show_search { self.server_search = None; }
         }
         if jump_next_unread { self.jump_next_unread(); }
+        if chat_scroll_key.is_some() { self.chat_scroll_request = chat_scroll_key; }
         if quick_switcher_shortcut { self.quick_switcher.toggle(); }
         if mentions_shortcut { self.toggle_mentions(); }
         self.send_paste_queue(ctx);
@@ -3987,6 +4048,13 @@ impl eframe::App for WeeChatApp {
                         let msg_area_width = ui.available_width();
                         ui.set_min_width(msg_area_width);
                         ui.set_max_width(msg_area_width);
+                        if let Some(request) = self.chat_scroll_request.take() {
+                            let row = ui.text_style_height(&TextStyle::Body);
+                            let delta = request.delta(self.chat_scroll_offset, self.chat_viewport_height, self.chat_content_height, row);
+                            if delta != 0.0 {
+                                ui.scroll_with_delta(egui::vec2(0.0, delta));
+                            }
+                        }
                         ui.spacing_mut().item_spacing.y = self.sp(1.0);
                         Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
                             if let (Some(buf_id), Some(messages)) = (current_buffer_id.as_ref(), current_buffer_messages.as_ref()) {
@@ -4467,6 +4535,8 @@ impl eframe::App for WeeChatApp {
                         self.chat_content_height = chat_scroll.content_size.y;
                         ctx.request_repaint();
                     }
+                    self.chat_scroll_offset = chat_scroll.state.clamped_offset().y;
+                    self.chat_viewport_height = chat_scroll.inner_rect.height();
 
                     let at_bottom = chat_scroll.state.clamped_offset().y + chat_scroll.inner_rect.height()
                         >= chat_scroll.content_size.y - 2.0;
@@ -4491,6 +4561,10 @@ impl eframe::App for WeeChatApp {
                 ui.centered_and_justified(|ui| { ui.label(egui::RichText::new("Select a buffer to start chatting").color(text_muted).size(16.0)); });
             }
         });
+
+        // A page key pressed while no chat was drawn (a settings panel, a script
+        // list) is dropped rather than kept for whenever a chat next shows.
+        self.chat_scroll_request = None;
 
         // -----------------------------------------------------------------------
         // Row context menu (rendered as a Foreground Area to avoid egui hit-test
@@ -4793,6 +4867,26 @@ mod tests {
         assert!(!WeeChatApp::is_image_url("https://files.nixsec.se/f.php?h=18TGUOq5&p=1"));
         assert!(!WeeChatApp::is_image_url("https://example.com/page.html#section.png-notes"));
         assert!(!WeeChatApp::is_image_url("https://example.com/docs#install"));
+    }
+
+    #[test]
+    fn page_keys_move_a_page_and_stop_at_the_ends() {
+        use super::ChatScroll::*;
+        // A 400 pt view on 2000 pt of chat, lines 20 pt tall: a page is 360.
+        let (viewport, content, row) = (400.0, 2000.0, 20.0);
+        let bottom = content - viewport;
+        assert_eq!(PageUp.delta(bottom, viewport, content, row), 360.0);
+        assert_eq!(PageDown.delta(800.0, viewport, content, row), -360.0);
+        // Near an end a page only goes as far as there is.
+        assert_eq!(PageUp.delta(100.0, viewport, content, row), 100.0);
+        assert_eq!(PageDown.delta(bottom - 50.0, viewport, content, row), -50.0);
+        assert_eq!(PageUp.delta(0.0, viewport, content, row), 0.0);
+        assert_eq!(PageDown.delta(bottom, viewport, content, row), 0.0);
+        assert_eq!(Top.delta(700.0, viewport, content, row), 700.0);
+        assert_eq!(Bottom.delta(700.0, viewport, content, row), -(bottom - 700.0));
+        // A chat shorter than its view has nowhere to go.
+        assert_eq!(PageUp.delta(0.0, viewport, 300.0, row), 0.0);
+        assert_eq!(Bottom.delta(0.0, viewport, 300.0, row), 0.0);
     }
 
     // Network tests: run with `cargo test -- --ignored`.

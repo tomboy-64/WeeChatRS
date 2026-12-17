@@ -369,6 +369,39 @@ fn continues_group(prev: Option<&Line>, line: &Line) -> bool {
             == prev.timestamp.with_timezone(&chrono::Local).date_naive()
 }
 
+/// The colour of the divider drawn where the day changes between two lines.
+const DATE_DIVIDER_COLOR: Color32 = Color32::from_rgb(60, 170, 80);
+
+/// A divider across the chat: a short centred line with `label` in the middle,
+/// `pad` above and below. The unread marker and the change of day use it.
+fn paint_divider(ui: &mut egui::Ui, label: &str, color: Color32, pad: f32) {
+    ui.add_space(pad);
+    let font = FontId::proportional(10.0);
+    let divider_height = ui.spacing().interact_size.y
+        .max(ui.fonts_mut(|f| f.row_height(&font)));
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), divider_height),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    let label = painter.layout_no_wrap(label.into(), font, color);
+    let total = (rect.width() * 0.4).max(label.size().x + 60.0).min(rect.width());
+    let line_w = ((total - label.size().x - 16.0) / 2.0).max(0.0);
+    let cy = rect.center().y;
+    let left = rect.center().x - total / 2.0;
+    let stroke = egui::Stroke::new(1.0, color);
+    painter.line_segment([egui::pos2(left, cy), egui::pos2(left + line_w, cy)], stroke);
+    painter.galley(egui::pos2(left + line_w + 8.0, cy - label.size().y / 2.0), label, color);
+    let right = left + total;
+    painter.line_segment([egui::pos2(right - line_w, cy), egui::pos2(right, cy)], stroke);
+    ui.add_space(pad);
+}
+
+/// The label of the divider between two days, as in "Tuesday, 15 December 2026".
+fn date_divider_label(date: chrono::NaiveDate) -> String {
+    date.format("%A, %-d %B %Y").to_string()
+}
+
 /// Density setting: Compact, Normal (today's spacing) and Relaxed, with the range between.
 pub(crate) const DENSITY_MIN: f32 = 0.5;
 pub(crate) const DENSITY_MAX: f32 = 1.25;
@@ -4018,6 +4051,8 @@ impl eframe::App for WeeChatApp {
                                 let mut marker_shown = false;
                                 // Previous line actually shown, for grouping consecutive messages from one nick.
                                 let mut prev_shown: Option<&Line> = None;
+                                // The local day of the previous line shown, to mark where the day changes.
+                                let mut prev_date: Option<chrono::NaiveDate> = None;
                                 let search_query = if self.search_text.is_empty() {
                                     None
                                 } else {
@@ -4046,6 +4081,12 @@ impl eframe::App for WeeChatApp {
                                         if !line.plain_prefix_lower.contains(q) && !line.plain_message_lower.contains(q) { continue; }
                                     }
 
+                                    let line_date = line.timestamp.with_timezone(&chrono::Local).date_naive();
+                                    if prev_date.is_some_and(|d| d != line_date) {
+                                        paint_divider(ui, &date_divider_label(line_date), DATE_DIVIDER_COLOR, self.sp(8.0));
+                                    }
+                                    prev_date = Some(line_date);
+
                                     let past_visit_marker = current_buffer_visit_marker_id.as_ref().map(|vid| {
                                         let lid = line.id.parse::<i64>().unwrap_or(0);
                                         let vid = vid.parse::<i64>().unwrap_or(0);
@@ -4066,31 +4107,7 @@ impl eframe::App for WeeChatApp {
                                         } else if !timed_out {
                                             ctx.request_repaint_after(std::time::Duration::from_secs(30).saturating_sub(elapsed));
                                         }
-                                        ui.add_space(self.sp(8.0));
-                                        let font = FontId::proportional(10.0);
-                                        let divider_height = ui.spacing().interact_size.y
-                                            .max(ui.fonts_mut(|f| f.row_height(&font)));
-                                        // A short centred line with the label in the middle.
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), divider_height),
-                                            egui::Sense::hover(),
-                                        );
-                                        let painter = ui.painter();
-                                        let label = painter.layout_no_wrap("Unread messages".into(), font, divider_color);
-                                        let total = (rect.width() * 0.4).max(label.size().x + 60.0).min(rect.width());
-                                        let line_w = ((total - label.size().x - 16.0) / 2.0).max(0.0);
-                                        let cy = rect.center().y;
-                                        let left = rect.center().x - total / 2.0;
-                                        let stroke = egui::Stroke::new(1.0, divider_color);
-                                        painter.line_segment([egui::pos2(left, cy), egui::pos2(left + line_w, cy)], stroke);
-                                        painter.galley(
-                                            egui::pos2(left + line_w + 8.0, cy - label.size().y / 2.0),
-                                            label.clone(),
-                                            divider_color,
-                                        );
-                                        let right = left + total;
-                                        painter.line_segment([egui::pos2(right - line_w, cy), egui::pos2(right, cy)], stroke);
-                                        ui.add_space(self.sp(8.0));
+                                        paint_divider(ui, "Unread messages", divider_color, self.sp(8.0));
                                         marker_shown = true;
                                         prev_shown = None; // a group never spans the unread divider
                                     }
@@ -4793,6 +4810,14 @@ mod tests {
         assert!(!WeeChatApp::is_image_url("https://files.nixsec.se/f.php?h=18TGUOq5&p=1"));
         assert!(!WeeChatApp::is_image_url("https://example.com/page.html#section.png-notes"));
         assert!(!WeeChatApp::is_image_url("https://example.com/docs#install"));
+    }
+
+    #[test]
+    fn date_divider_names_the_day() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert_eq!(super::date_divider_label(date), "Tuesday, 15 December 2026");
+        let date = chrono::NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        assert_eq!(super::date_divider_label(date), "Sunday, 3 January 2027");
     }
 
     // Network tests: run with `cargo test -- --ignored`.

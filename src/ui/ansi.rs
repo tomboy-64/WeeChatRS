@@ -207,16 +207,46 @@ impl ANSIParser {
     }
 }
 
-/// Whether a message looks like ASCII art: block, box-drawing or braille characters,
-/// or runs of spaces that carry the layout. Such lines are drawn on one row, spaces
-/// and all, instead of being wrapped and spaced like prose.
+/// Whether a message looks like ASCII art or a table, whose layout lives in its
+/// characters and spacing. Such lines are drawn on one row, spaces and all, and
+/// scroll sideways when wider than the chat, instead of being wrapped like prose.
+///
+/// A false positive costs a line that runs off the side behind a scroll bar, so
+/// one stray drawing character or one wide gap in prose is not enough:
+/// - drawing characters (block, box-drawing, braille) make up a quarter of it, or
+/// - spaces carry the layout (an indent of two, or a gap of three or more) and
+///   either most of it is punctuation, as in `/\_/\`, or there are at least two
+///   gaps between short cells, as in a column-aligned listing.
 pub fn looks_like_art(text: &str) -> bool {
-    if text.chars().any(|c| matches!(c, '\u{2500}'..='\u{259F}' | '\u{2800}'..='\u{28FF}')) {
+    let text = text.trim_end();
+    let visible = text.chars().filter(|c| !c.is_whitespace()).count();
+    if visible == 0 {
+        return false;
+    }
+    let drawing = text.chars()
+        .filter(|c| matches!(c, '\u{2500}'..='\u{259F}' | '\u{2800}'..='\u{28FF}'))
+        .count();
+    if drawing * 4 >= visible {
         return true;
     }
-    let trimmed = text.trim_end();
-    trimmed.starts_with("  ") || trimmed.contains("   ")
+
+    let indented = text.starts_with("  ");
+    // The text between wide gaps, leading indent left out.
+    let cells: Vec<&str> = text.trim_start().split("   ").map(str::trim).filter(|c| !c.is_empty()).collect();
+    let gaps = cells.len().saturating_sub(1);
+    if !indented && gaps == 0 {
+        return false;
+    }
+    let punctuation = text.chars().filter(|c| !c.is_whitespace() && !c.is_alphanumeric()).count();
+    if punctuation * 2 >= visible {
+        return true;
+    }
+    gaps >= 2 && cells.iter().all(|c| c.chars().count() <= MAX_TABLE_CELL)
 }
+
+/// The longest text between two wide gaps that still reads as a table cell
+/// rather than a sentence that happens to contain a few runs of spaces.
+const MAX_TABLE_CELL: usize = 40;
 
 fn apply_sgr(params: &str, state: &mut AnsiStyle) {
     let codes: Vec<u8> = if params.is_empty() {
@@ -289,9 +319,25 @@ mod tests {
         assert!(looks_like_art("▄▄▄ ▀▀▀"));
         assert!(looks_like_art("⣿⣿⣿"));
         assert!(looks_like_art("   /\\_/\\"));
-        assert!(looks_like_art("a   b"));
+        assert!(looks_like_art(" ( o.o )   >^<   ~~~"));
+        assert!(looks_like_art("┌──────┬──────┐ │ nick │ host │"));
+        assert!(looks_like_art("#rust      1432   Rust programming language"));
         assert!(!looks_like_art("hello there, how are you?"));
         assert!(!looks_like_art("ends with spaces   "));
+        assert!(!looks_like_art(""));
+        assert!(!looks_like_art("   "));
+    }
+
+    /// Prose that the old test (any drawing character, any indent, any gap of three
+    /// spaces) took for art, and so drew on one unwrapped row behind a scroll bar.
+    #[test]
+    fn prose_with_a_stray_gap_or_line_character_still_wraps() {
+        let long = "and that is why the build broke on Friday, which nobody noticed until the release went out";
+        assert!(!looks_like_art(&format!("ok so the release is out ─ {long}")));
+        assert!(!looks_like_art(&format!("sorry, typo.   {long}")));
+        assert!(!looks_like_art(&format!("  {long}")));
+        assert!(!looks_like_art(&format!("> {long}   {long}   {long}")));
+        assert!(!looks_like_art("a   b"));
     }
 
     #[test]

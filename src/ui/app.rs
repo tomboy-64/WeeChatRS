@@ -369,6 +369,11 @@ fn continues_group(prev: Option<&Line>, line: &Line) -> bool {
             == prev.timestamp.with_timezone(&chrono::Local).date_naive()
 }
 
+/// The date in the chat's top right corner, as in "Tue, 15 Dec 2026".
+fn corner_date_label(date: chrono::NaiveDate) -> String {
+    date.format("%a, %-d %b %Y").to_string()
+}
+
 /// Density setting: Compact, Normal (today's spacing) and Relaxed, with the range between.
 pub(crate) const DENSITY_MIN: f32 = 0.5;
 pub(crate) const DENSITY_MAX: f32 = 1.25;
@@ -3975,6 +3980,8 @@ impl eframe::App for WeeChatApp {
                     ui.spacing_mut().scroll.bar_outer_margin = 6.0;
                     // A scroll position per buffer: one shared by all of them carried one
                     // buffer's offset into the next, which then opened scrolled up.
+                    // The day of the line at the top of the view, for the date in the corner.
+                    let mut top_line_date: Option<chrono::NaiveDate> = None;
                     let chat_scroll = ScrollArea::vertical()
                         .id_salt(("chat", current_buffer_id.clone().unwrap_or_default()))
                         .stick_to_bottom(true)
@@ -4435,6 +4442,9 @@ impl eframe::App for WeeChatApp {
                                     // Detect secondary (right) click via raw input — bypasses the
                                     // egui hit test so image/expand buttons still win primary clicks.
                                     let row_rect = row_resp.response.rect;
+                                    if top_line_date.is_none() && row_rect.bottom() > ui.clip_rect().top() {
+                                        top_line_date = Some(line.timestamp.with_timezone(&chrono::Local).date_naive());
+                                    }
                                     if let Some((id, _, scrolled)) = &mut self.jump_to_line {
                                         if *id == line.id && !*scrolled {
                                             row_resp.response.scroll_to_me(Some(egui::Align::Center));
@@ -4466,6 +4476,20 @@ impl eframe::App for WeeChatApp {
                     if (chat_scroll.content_size.y - self.chat_content_height).abs() > 0.5 {
                         self.chat_content_height = chat_scroll.content_size.y;
                         ctx.request_repaint();
+                    }
+
+                    // Scrolled back past today, the top right corner says which day the
+                    // top line is from, so the date stays known while scrolling back.
+                    if let Some(date) = top_line_date.filter(|d| *d < chrono::Local::now().date_naive()) {
+                        let galley = ui.painter().layout_no_wrap(corner_date_label(date), FontId::proportional(11.0), text_muted);
+                        let pad = egui::vec2(8.0, 3.0);
+                        let size = galley.size() + 2.0 * pad;
+                        // Clear of the scroll bar and the chat's own margin.
+                        let top_right = chat_scroll.inner_rect.right_top() + egui::vec2(-22.0, 6.0);
+                        let rect = Rect::from_min_size(egui::pos2(top_right.x - size.x, top_right.y), size);
+                        let painter = ui.painter();
+                        painter.rect(rect, CornerRadius::same(4), base_bg.gamma_multiply(0.92), Stroke::new(1.0, border_color), egui::StrokeKind::Inside);
+                        painter.galley(rect.min + pad, galley, text_muted);
                     }
 
                     let at_bottom = chat_scroll.state.clamped_offset().y + chat_scroll.inner_rect.height()
@@ -4793,6 +4817,14 @@ mod tests {
         assert!(!WeeChatApp::is_image_url("https://files.nixsec.se/f.php?h=18TGUOq5&p=1"));
         assert!(!WeeChatApp::is_image_url("https://example.com/page.html#section.png-notes"));
         assert!(!WeeChatApp::is_image_url("https://example.com/docs#install"));
+    }
+
+    #[test]
+    fn corner_date_is_short() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert_eq!(super::corner_date_label(date), "Tue, 15 Dec 2026");
+        let date = chrono::NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        assert_eq!(super::corner_date_label(date), "Sun, 3 Jan 2027");
     }
 
     // Network tests: run with `cargo test -- --ignored`.
